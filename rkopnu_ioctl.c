@@ -74,6 +74,27 @@ int rkopnu_ioctl_mem_create(struct drm_device *dev, void *data, struct drm_file 
 	struct sg_table *sgt;
 	int ret;
 
+	/*
+	 * Vendor semantics (rknpu_gem_create_ioctl): a nonzero handle means
+	 * "look up this existing object and hand back its obj_addr/dma_addr/size".
+	 * librknnrt issues exactly this after PRIME_FD_TO_HANDLE in
+	 * rknn_create_mem_from_fd(); without it the import silently proceeds with
+	 * dma_addr 0 and every job whose weights sit at a nonzero offset of an
+	 * imported buffer reads them from IOVA 0 (measured 2026-09-06 on boltzmann:
+	 * ggml-rknpu2 produced garbage for every model, cores 1/2 segments wrong).
+	 */
+	if (args->handle) {
+		gem = drm_gem_object_lookup(file, args->handle);
+		if (!gem)
+			return -ENOENT;
+		bo = to_rocket_bo(gem);
+		args->dma_addr = bo->mm.start;
+		args->obj_addr = (u64)(uintptr_t)gem;
+		args->size = bo->size;
+		drm_gem_object_put(gem);
+		return 0;
+	}
+
 	shmem = drm_gem_shmem_create(dev, args->size);
 	if (IS_ERR(shmem))
 		return PTR_ERR(shmem);
