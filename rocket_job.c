@@ -21,7 +21,11 @@
 #include <drm/drm_gem_shmem_helper.h>
 #include "rknpu_ioctl.h"
 
-#define JOB_TIMEOUT_MS 500
+/* One vendor-ABI job may now run several 4095-task chunks back to back, and the
+ * drm_sched TDR is armed once per job. A timeout lands in rocket_reset(), whose
+ * IOMMU-stall path has soft-locked the box before -- keep it well above the
+ * longest real job, but below the 5 s wait in the SUBMIT ioctl. */
+#define JOB_TIMEOUT_MS 3000
 
 static struct rocket_job *
 to_rocket_job(struct drm_sched_job *sched_job)
@@ -152,7 +156,7 @@ static void rknpu_core_task_range(const struct rocket_job *job, int ci, int *ts,
 	}
 }
 
-static void rocket_job_hw_submit(struct rocket_core *core, struct rocket_job *job)
+static int rocket_job_hw_submit(struct rocket_core *core, struct rocket_job *job)
 {
 	unsigned int extra_bit;
 	int ci = core->index;
@@ -160,7 +164,7 @@ static void rocket_job_hw_submit(struct rocket_core *core, struct rocket_job *jo
 	struct rknpu_task *first, *last;
 
 	if (atomic_read(&core->reset.pending))
-		return;
+		return 0;
 
 	job->next_task_idx++;
 
@@ -181,8 +185,10 @@ static void rocket_job_hw_submit(struct rocket_core *core, struct rocket_job *jo
 		tn -= chunk * RKNPU_MAX_SUBMIT;
 		if (tn > RKNPU_MAX_SUBMIT)
 			tn = RKNPU_MAX_SUBMIT;
-		if (tn <= 0)
-			return;
+		/* Unreachable while task_count comes from the same range; if it
+		 * ever diverges, fail the job instead of leaving it to the TDR. */
+		if (WARN_ON_ONCE(tn <= 0))
+			return -EINVAL;
 	}
 	first = &job->rk_tasks[ts];
 	last = &job->rk_tasks[ts + tn - 1];
@@ -207,6 +213,7 @@ static void rocket_job_hw_submit(struct rocket_core *core, struct rocket_job *jo
 	rocket_pc_writel(core, TASK_DMA_BASE_ADDR, (u32)job->rk_task_base_addr);
 	rocket_pc_writel(core, OPERATION_ENABLE, 0x1);
 	rocket_pc_writel(core, OPERATION_ENABLE, 0x0);
+	return 0;
 }
 
 static int rocket_acquire_object_fences(struct drm_gem_object **bos,
@@ -424,7 +431,9 @@ static struct dma_fence *rocket_job_run(struct drm_sched_job *sched_job)
 		}
 		if (!attach_err) {
 			core->in_flight_job = job;
-			rocket_job_hw_submit(core, job);
+			attach_err = rocket_job_hw_submit(core, job);
+			if (attach_err)
+				core->in_flight_job = NULL;
 		}
 	}
 
@@ -460,8 +469,11 @@ static void rocket_job_handle_irq(struct rocket_core *core)
 	scoped_guard(mutex, &core->job_lock)
 		if (core->in_flight_job) {
 			if (core->in_flight_job->next_task_idx < core->in_flight_job->task_count) {
-				rocket_job_hw_submit(core, core->in_flight_job);
-				return;
+				int err = rocket_job_hw_submit(core, core->in_flight_job);
+
+				if (!err)
+					return;
+				dma_fence_set_error(core->in_flight_job->done_fence, err);
 			}
 
 			/* rkopnu perf: leave the domain attached (see rocket_job_run) */
