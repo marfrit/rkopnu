@@ -27,6 +27,11 @@
  * longest real job, but below the 5 s wait in the SUBMIT ioctl. */
 #define JOB_TIMEOUT_MS 3000
 
+/* rkopnu trace (2026-09-27): chunked-job diagnosis. Off by default; enable with
+ * echo 1 > /sys/module/rkopnu/parameters/trace */
+static bool rkopnu_trace;
+module_param_named(trace, rkopnu_trace, bool, 0644);
+
 static struct rocket_job *
 to_rocket_job(struct drm_sched_job *sched_job)
 {
@@ -208,6 +213,11 @@ static int rocket_job_hw_submit(struct rocket_core *core, struct rocket_job *job
 	rocket_pc_writel(core, REGISTER_AMOUNTS,
 			 (first->regcfg_amount + 4 + 2 - 1) / 2 - 1);
 	rocket_pc_writel(core, INTERRUPT_MASK, last->int_mask);
+	job->rk_dbg_want_mask = last->int_mask;
+	if (rkopnu_trace && job->task_count > 1)
+		dev_info_ratelimited(core->dev, "trace submit chunk %u/%u ts=%d tn=%d mask first=0x%x last=0x%x pp=%u\n",
+				     job->next_task_idx, job->task_count, ts, tn,
+				     first->int_mask, last->int_mask, job->rk_pp_en);
 	rocket_pc_writel(core, INTERRUPT_CLEAR, first->int_mask);
 	rocket_pc_writel(core, TASK_CON, ((0x6 | job->rk_pp_en) << 12) | tn);
 	rocket_pc_writel(core, TASK_DMA_BASE_ADDR, (u32)job->rk_task_base_addr);
@@ -468,6 +478,13 @@ static void rocket_job_handle_irq(struct rocket_core *core)
 
 	scoped_guard(mutex, &core->job_lock)
 		if (core->in_flight_job) {
+			if (rkopnu_trace && (core->in_flight_job->task_count > 1 ||
+			    !(core->dbg_irq_status & core->in_flight_job->rk_dbg_want_mask)))
+				dev_info_ratelimited(core->dev, "trace irq chunk %u/%u raw=0x%x status=0x%x want=0x%x\n",
+						     core->in_flight_job->next_task_idx,
+						     core->in_flight_job->task_count,
+						     core->dbg_irq_raw, core->dbg_irq_status,
+						     core->in_flight_job->rk_dbg_want_mask);
 			if (core->in_flight_job->next_task_idx < core->in_flight_job->task_count) {
 				int err = rocket_job_hw_submit(core, core->in_flight_job);
 
@@ -531,10 +548,12 @@ static enum drm_gpu_sched_stat rocket_job_timedout(struct drm_sched_job *sched_j
 	struct rocket_device *rdev = job->rdev;
 	struct rocket_core *core = sched_to_core(rdev, sched_job->sched);
 
-	dev_err(core->dev, "NPU job timed out (#%u); int_raw=0x%x int_status=0x%x",
+	dev_err(core->dev, "NPU job timed out (#%u); int_raw=0x%x int_status=0x%x chunk %u/%u want=0x%x last_irq raw=0x%x status=0x%x",
 		job->timeout_count + 1,
 		rocket_pc_readl(core, INTERRUPT_RAW_STATUS),
-		rocket_pc_readl(core, INTERRUPT_STATUS));
+		rocket_pc_readl(core, INTERRUPT_STATUS),
+		job->next_task_idx, job->task_count, job->rk_dbg_want_mask,
+		core->dbg_irq_raw, core->dbg_irq_status);
 
 	atomic_set(&core->reset.pending, 1);
 	rocket_reset(core, sched_job);
@@ -577,6 +596,9 @@ static irqreturn_t rocket_job_irq_handler(int irq, void *data)
 {
 	struct rocket_core *core = data;
 	u32 raw_status = rocket_pc_readl(core, INTERRUPT_RAW_STATUS);
+
+	core->dbg_irq_raw = raw_status;
+	core->dbg_irq_status = rocket_pc_readl(core, INTERRUPT_STATUS);
 
 	WARN_ON(raw_status & PC_INTERRUPT_RAW_STATUS_DMA_READ_ERROR);
 	WARN_ON(raw_status & PC_INTERRUPT_RAW_STATUS_DMA_WRITE_ERROR);

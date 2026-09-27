@@ -54,6 +54,8 @@ struct rocket_core {
 
 	struct mutex job_lock;
 	struct rocket_job *in_flight_job;
+	u32 dbg_irq_raw;	/* rkopnu trace: INTERRUPT_RAW_STATUS at hard IRQ */
+	u32 dbg_irq_status;	/* rkopnu trace: INTERRUPT_STATUS at hard IRQ */
 
 	spinlock_t fence_lock;
 
