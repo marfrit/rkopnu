@@ -126,6 +126,32 @@ fail:
 	return ret;
 }
 
+/* RK3588: PC TASK_CON carries the task count in 12 bits (vendor
+ * rknpu_drv.c: .max_submit_number = (1 << 12) - 1). */
+#define RKNPU_MAX_SUBMIT ((1 << 12) - 1)
+
+/* Full task range [ts, ts+tn) this core runs for a vendor-ABI job. */
+static void rknpu_core_task_range(const struct rocket_job *job, int ci, int *ts, int *tn)
+{
+	/* RK3588 (num_irqs>1): per-core task range comes from subcore_task[] */
+	if (job->rk_use_core_num == 3) {
+		*ts = job->rk_subcore[ci + 2].task_start;
+		*tn = job->rk_subcore[ci + 2].task_number;
+	} else {
+		*ts = job->rk_subcore[ci].task_start;
+		*tn = job->rk_subcore[ci].task_number;
+	}
+	/* Fall back to the whole-job range if the subcore slot is empty or its
+	 * range escapes the job's declared [task_start, task_start+task_number).
+	 * Defends against reading an unfilled/garbage subcore_task[] slot, which
+	 * would index rk_tasks[] out of the vmap'd BO and oops. */
+	if (*tn == 0 || *ts < job->rk_task_start ||
+	    *ts + *tn > job->rk_task_start + job->rk_task_number) {
+		*ts = job->rk_task_start;
+		*tn = job->rk_task_number;
+	}
+}
+
 static void rocket_job_hw_submit(struct rocket_core *core, struct rocket_job *job)
 {
 	unsigned int extra_bit;
@@ -138,22 +164,25 @@ static void rocket_job_hw_submit(struct rocket_core *core, struct rocket_job *jo
 
 	job->next_task_idx++;
 
-	/* RK3588 (num_irqs>1): per-core task range comes from subcore_task[] */
-	if (job->rk_use_core_num == 3) {
-		ts = job->rk_subcore[ci + 2].task_start;
-		tn = job->rk_subcore[ci + 2].task_number;
-	} else {
-		ts = job->rk_subcore[ci].task_start;
-		tn = job->rk_subcore[ci].task_number;
-	}
-	/* Fall back to the whole-job range if the subcore slot is empty or its
-	 * range escapes the job's declared [task_start, task_start+task_number).
-	 * Defends against reading an unfilled/garbage subcore_task[] slot, which
-	 * would index rk_tasks[] out of the vmap'd BO and oops. */
-	if (tn == 0 || ts < job->rk_task_start ||
-	    ts + tn > job->rk_task_start + job->rk_task_number) {
-		ts = job->rk_task_start;
-		tn = job->rk_task_number;
+	rknpu_core_task_range(job, ci, &ts, &tn);
+
+	/* Chunked commit (vendor rknpu_job_subcore_commit): the PC TASK_CON
+	 * task-number field is 12 bits on RK3588, so at most RKNPU_MAX_SUBMIT
+	 * tasks per commit. next_task_idx was already advanced above, so this
+	 * commit is chunk (next_task_idx - 1); the IRQ path re-submits while
+	 * next_task_idx < task_count (task_count = number of chunks). Without
+	 * this, jobs with > 4095 tasks (e.g. a 152k-vocab output head) had
+	 * their count overflow into TASK_CON's upper fields and left most of
+	 * the output unwritten (zeros) -- rows >= 41 of Qwen2.5-1.5B's head. */
+	{
+		int chunk = job->next_task_idx - 1;
+
+		ts += chunk * RKNPU_MAX_SUBMIT;
+		tn -= chunk * RKNPU_MAX_SUBMIT;
+		if (tn > RKNPU_MAX_SUBMIT)
+			tn = RKNPU_MAX_SUBMIT;
+		if (tn <= 0)
+			return;
 	}
 	first = &job->rk_tasks[ts];
 	last = &job->rk_tasks[ts + tn - 1];
@@ -873,7 +902,7 @@ int rkopnu_ioctl_submit(struct drm_device *dev, void *data, struct drm_file *fil
 	if (ret)
 		goto out_put_job;
 
-	rjob->task_count = 1; /* one PC program per core drives its subcore range */
+	rjob->task_count = 1; /* set below from the per-core task range (chunked commits) */
 	rjob->tasks = NULL;
 	rjob->rk_tasks = tasks;
 	memcpy(rjob->rk_subcore, args->subcore_task, sizeof(rjob->rk_subcore));
@@ -883,6 +912,14 @@ int rkopnu_ioctl_submit(struct drm_device *dev, void *data, struct drm_file *fil
 	rjob->rk_task_start = args->task_start;
 	rjob->rk_task_number = args->task_number;
 	rjob->rk_pp_en = (args->flags & RKNPU_JOB_PINGPONG) ? 1 : 0;
+	{
+		int cts, ctn, cci = rknpu_wait_core_index(args->core_mask);
+
+		if (cci >= rdev->num_cores)
+			cci = 0;
+		rknpu_core_task_range(rjob, cci, &cts, &ctn);
+		rjob->task_count = ctn > 0 ? DIV_ROUND_UP(ctn, RKNPU_MAX_SUBMIT) : 1;
+	}
 
 	rjob->in_bo_count = 0;
 	rjob->out_bo_count = 0;
