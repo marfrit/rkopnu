@@ -25,7 +25,7 @@
  * drm_sched TDR is armed once per job. A timeout lands in rocket_reset(), whose
  * IOMMU-stall path has soft-locked the box before -- keep it well above the
  * longest real job, but below the 5 s wait in the SUBMIT ioctl. */
-#define JOB_TIMEOUT_MS 3000
+#define JOB_TIMEOUT_MS 10000
 
 /* rkopnu trace (2026-09-27): chunked-job diagnosis. Off by default; enable with
  * echo 1 > /sys/module/rkopnu/parameters/trace */
@@ -993,7 +993,7 @@ int rkopnu_ioctl_submit(struct drm_device *dev, void *data, struct drm_file *fil
 	 */
 	if (rjob->inference_done_fence) {
 		long tout = dma_fence_wait_timeout(rjob->inference_done_fence,
-						   false, msecs_to_jiffies(5000));
+						   false, msecs_to_jiffies(JOB_TIMEOUT_MS + 2000));
 		if (tout <= 0) {
 			/*
 			 * Pre-existing bug (not introduced by multi-domain): this
