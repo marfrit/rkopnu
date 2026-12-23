@@ -56,6 +56,8 @@ struct rocket_core {
 	struct rocket_job *in_flight_job;
 	atomic_t irq_error;
 	bool pm_held;
+	u32 dbg_irq_raw;	/* rkopnu trace: INTERRUPT_RAW_STATUS at hard IRQ */
+	u32 dbg_irq_status;	/* rkopnu trace: INTERRUPT_STATUS at hard IRQ */
 
 	spinlock_t fence_lock;
 

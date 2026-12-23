@@ -22,7 +22,16 @@
 #include <drm/drm_gem_shmem_helper.h>
 #include "rknpu_ioctl.h"
 
-#define JOB_TIMEOUT_MS 500
+/* One vendor-ABI job may now run several 4095-task chunks back to back, and the
+ * drm_sched TDR is armed once per job. A timeout lands in rocket_reset(), whose
+ * IOMMU-stall path has soft-locked the box before -- keep it well above the
+ * longest real job, but below the 5 s wait in the SUBMIT ioctl. */
+#define JOB_TIMEOUT_MS 10000
+
+/* rkopnu trace (2026-09-27): chunked-job diagnosis. Off by default; enable with
+ * echo 1 > /sys/module/rkopnu/parameters/trace */
+static bool rkopnu_trace;
+module_param_named(trace, rkopnu_trace, bool, 0644);
 
 static struct rocket_job *
 to_rocket_job(struct drm_sched_job *sched_job)
@@ -128,13 +137,22 @@ fail:
 	return ret;
 }
 
-static void rocket_job_hw_submit(struct rocket_core *core, struct rocket_job *job)
+/* RK3588: PC TASK_CON carries the task count in 12 bits (vendor
+ * rknpu_drv.c: .max_submit_number = (1 << 12) - 1). */
+#define RKNPU_MAX_SUBMIT ((1 << 12) - 1)
+
+static int rocket_job_hw_submit(struct rocket_core *core, struct rocket_job *job)
 {
+	const struct rkopnu_chunk *chunk;
 	unsigned int extra_bit;
 
 	if (atomic_read(&core->reset.pending))
-		return;
+		return 0;
 
+	if (WARN_ON_ONCE(!job->rk_chunks || job->next_task_idx >= job->task_count))
+		return -EINVAL;
+
+	chunk = &job->rk_chunks[job->next_task_idx];
 	atomic_set(&core->irq_error, 0);
 
 	/* enable the PP pipeline (vendor rknpu enable writes = rocket CNA/CORE S_POINTER) */
@@ -148,15 +166,21 @@ static void rocket_job_hw_submit(struct rocket_core *core, struct rocket_job *jo
 					    CORE_S_POINTER_POINTER_PP_MODE(1) | extra_bit);
 
 	/* PC program (vendor rknpu_job_subcore_commit_pc, rk3588: scale=2, extra=4, bits=12) */
-	rocket_pc_writel(core, BASE_ADDRESS, job->rk_regcmd_addr);
+	rocket_pc_writel(core, BASE_ADDRESS, chunk->regcmd_addr);
 	rocket_pc_writel(core, REGISTER_AMOUNTS,
-			 (job->rk_regcfg_amount + 4 + 2 - 1) / 2 - 1);
-	rocket_pc_writel(core, INTERRUPT_MASK, job->rk_last_int_mask);
-	rocket_pc_writel(core, INTERRUPT_CLEAR, job->rk_first_int_mask);
-	rocket_pc_writel(core, TASK_CON, ((0x6 | job->rk_pp_en) << 12) | job->rk_tn);
+			 (chunk->regcfg_amount + 4 + 2 - 1) / 2 - 1);
+	rocket_pc_writel(core, INTERRUPT_MASK, chunk->last_int_mask);
+	job->rk_dbg_want_mask = chunk->last_int_mask;
+	if (rkopnu_trace && job->task_count > 1)
+		dev_info_ratelimited(core->dev, "trace submit chunk %u/%u ts=%u tn=%u mask first=0x%x last=0x%x pp=%u\n",
+				     job->next_task_idx + 1, job->task_count, chunk->ts, chunk->tn,
+				     chunk->first_int_mask, chunk->last_int_mask, job->rk_pp_en);
+	rocket_pc_writel(core, INTERRUPT_CLEAR, chunk->first_int_mask);
+	rocket_pc_writel(core, TASK_CON, ((0x6 | job->rk_pp_en) << 12) | chunk->tn);
 	rocket_pc_writel(core, TASK_DMA_BASE_ADDR, (u32)job->rk_task_base_addr);
 	rocket_pc_writel(core, OPERATION_ENABLE, 0x1);
 	rocket_pc_writel(core, OPERATION_ENABLE, 0x0);
+	return 0;
 }
 
 static int rocket_acquire_object_fences(struct drm_gem_object **bos,
@@ -269,6 +293,7 @@ static void rocket_job_cleanup(struct kref *ref)
 	}
 
 	kvfree(job->tasks);
+	kvfree(job->rk_chunks);
 
 	kfree(job);
 }
@@ -362,7 +387,9 @@ static struct dma_fence *rocket_job_run(struct drm_sched_job *sched_job)
 		}
 		if (!attach_err) {
 			core->in_flight_job = job;
-			rocket_job_hw_submit(core, job);
+			attach_err = rocket_job_hw_submit(core, job);
+			if (attach_err)
+				core->in_flight_job = NULL;
 		}
 	}
 
@@ -378,30 +405,40 @@ static struct dma_fence *rocket_job_run(struct drm_sched_job *sched_job)
 static void rocket_job_handle_irq(struct rocket_core *core)
 {
 	scoped_guard(mutex, &core->job_lock) {
-		if (!core->in_flight_job)
+		struct rocket_job *job = core->in_flight_job;
+		int irq_err;
+
+		if (!job)
 			return;
+
+		if (rkopnu_trace && (job->task_count > 1 ||
+		    !(core->dbg_irq_status & job->rk_dbg_want_mask)))
+			dev_info_ratelimited(core->dev, "trace irq chunk %u/%u raw=0x%x status=0x%x want=0x%x\n",
+					     job->next_task_idx + 1, job->task_count,
+					     core->dbg_irq_raw, core->dbg_irq_status,
+					     job->rk_dbg_want_mask);
 
 		rocket_pc_writel(core, OPERATION_ENABLE, 0x0);
 		rocket_pc_writel(core, INTERRUPT_CLEAR, 0xffffffff);
 
-		{
-			int irq_err = atomic_xchg(&core->irq_error, 0);
+		irq_err = atomic_xchg(&core->irq_error, 0);
+		if (!irq_err) {
+			job->next_task_idx++;
+			if (job->next_task_idx < job->task_count) {
+				int err = rocket_job_hw_submit(core, job);
 
-			if (!irq_err) {
-				core->in_flight_job->next_task_idx++;
-				if (core->in_flight_job->next_task_idx < core->in_flight_job->task_count) {
-					rocket_job_hw_submit(core, core->in_flight_job);
+				if (!err)
 					return;
-				}
-			} else {
-				dma_fence_set_error(core->in_flight_job->done_fence, irq_err);
+				dma_fence_set_error(job->done_fence, err);
 			}
-
-			/* rkopnu perf: leave the domain attached (see rocket_job_run) */
-			dma_fence_signal(core->in_flight_job->done_fence);
-			rocket_device_pm_put(core->rdev);
-			core->in_flight_job = NULL;
+		} else {
+			dma_fence_set_error(job->done_fence, irq_err);
 		}
+
+		/* rkopnu perf: leave the domain attached (see rocket_job_run) */
+		dma_fence_signal(job->done_fence);
+		rocket_device_pm_put(core->rdev);
+		core->in_flight_job = NULL;
 	}
 }
 
@@ -453,10 +490,12 @@ static enum drm_gpu_sched_stat rocket_job_timedout(struct drm_sched_job *sched_j
 	struct rocket_device *rdev = job->rdev;
 	struct rocket_core *core = sched_to_core(rdev, sched_job->sched);
 
-	dev_err(core->dev, "NPU job timed out (#%u); int_raw=0x%x int_status=0x%x",
+	dev_err(core->dev, "NPU job timed out (#%u); int_raw=0x%x int_status=0x%x chunk %u/%u want=0x%x last_irq raw=0x%x status=0x%x",
 		job->timeout_count + 1,
 		rocket_pc_readl(core, INTERRUPT_RAW_STATUS),
-		rocket_pc_readl(core, INTERRUPT_STATUS));
+		rocket_pc_readl(core, INTERRUPT_STATUS),
+		job->next_task_idx, job->task_count, job->rk_dbg_want_mask,
+		core->dbg_irq_raw, core->dbg_irq_status);
 
 	atomic_set(&core->reset.pending, 1);
 	rocket_reset(core, sched_job);
@@ -499,6 +538,9 @@ static irqreturn_t rocket_job_irq_handler(int irq, void *data)
 {
 	struct rocket_core *core = data;
 	u32 raw_status = rocket_pc_readl(core, INTERRUPT_RAW_STATUS);
+
+	core->dbg_irq_raw = raw_status;
+	core->dbg_irq_status = rocket_pc_readl(core, INTERRUPT_STATUS);
 
 	WARN_ON(raw_status & PC_INTERRUPT_RAW_STATUS_DMA_READ_ERROR);
 	WARN_ON(raw_status & PC_INTERRUPT_RAW_STATUS_DMA_WRITE_ERROR);
@@ -801,10 +843,10 @@ int rkopnu_ioctl_submit(struct drm_device *dev, void *data, struct drm_file *fil
 	struct rknpu_submit *args = data;
 	struct drm_gem_object *task_gem;
 	struct rknpu_task *tasks;
+	struct rkopnu_chunk *chunks = NULL;
 	struct rocket_job *rjob;
 	struct iosys_map map;
-	u32 ts, tn, use_core_num;
-	u32 regcmd_addr, regcfg_amount, first_int_mask, last_int_mask;
+	u32 ts, tn, use_core_num, n_chunks, c;
 	size_t max_tasks;
 	int ci, ret;
 
@@ -841,8 +883,8 @@ int rkopnu_ioctl_submit(struct drm_device *dev, void *data, struct drm_file *fil
 	max_tasks = task_gem->size / sizeof(struct rknpu_task);
 
 	/* Select and bounds-check the per-core task slice while the task BO is mapped,
-	 * then copy the needed PC register scalars into rjob and unmap immediately so a
-	 * timeout can never leave rjob dangling into an unmapped BO. */
+	 * pre-splitting into <=RKNPU_MAX_SUBMIT (4095) chunks so we can unmap task_gem
+	 * immediately and a timeout can never leave rjob dangling into an unmapped BO. */
 	ts = args->subcore_task[ci].task_start;
 	tn = args->subcore_task[ci].task_number;
 	if (tn == 0 || ts < args->task_start ||
@@ -850,44 +892,56 @@ int rkopnu_ioctl_submit(struct drm_device *dev, void *data, struct drm_file *fil
 		ts = args->task_start;
 		tn = args->task_number;
 	}
-	if (tn == 0 || tn > PC_TASK_CON_TASK_NUMBER__MASK ||
-	    (u64)ts + tn > max_tasks) {
-		drm_gem_vunmap(task_gem, &map);
-		dma_resv_unlock(task_gem->resv);
-		drm_gem_object_put(task_gem);
-		return -EINVAL;
+	if (tn == 0 || (u64)ts + tn > max_tasks) {
+		ret = -EINVAL;
+		goto out_unmap;
 	}
 
-	regcmd_addr = (u32)tasks[ts].regcmd_addr;
-	regcfg_amount = tasks[ts].regcfg_amount;
-	first_int_mask = tasks[ts].int_mask;
-	last_int_mask = tasks[ts + tn - 1].int_mask;
+	n_chunks = DIV_ROUND_UP(tn, RKNPU_MAX_SUBMIT);
+	chunks = kvmalloc_array(n_chunks, sizeof(*chunks), GFP_KERNEL);
+	if (!chunks) {
+		ret = -ENOMEM;
+		goto out_unmap;
+	}
+
+	for (c = 0; c < n_chunks; c++) {
+		u32 c_off = c * RKNPU_MAX_SUBMIT;
+		u32 c_ts = ts + c_off;
+		u32 c_tn = min_t(u32, RKNPU_MAX_SUBMIT, tn - c_off);
+		u32 regcfg = tasks[c_ts].regcfg_amount;
+
+		if (regcfg > U32_MAX - 5) {
+			ret = -EINVAL;
+			goto out_unmap;
+		}
+		chunks[c].regcmd_addr = (u32)tasks[c_ts].regcmd_addr;
+		chunks[c].regcfg_amount = regcfg;
+		chunks[c].first_int_mask = tasks[c_ts].int_mask;
+		chunks[c].last_int_mask = tasks[c_ts + c_tn - 1].int_mask;
+		chunks[c].ts = c_ts;
+		chunks[c].tn = c_tn;
+	}
 
 	drm_gem_vunmap(task_gem, &map);
 	dma_resv_unlock(task_gem->resv);
 	drm_gem_object_put(task_gem);
 
-	if (regcfg_amount > U32_MAX - 5)
-		return -EINVAL;
-
 	rjob = kzalloc_obj(*rjob);
-	if (!rjob)
+	if (!rjob) {
+		kvfree(chunks);
 		return -ENOMEM;
+	}
 	kref_init(&rjob->refcount);
 	rjob->rdev = rdev;
+	rjob->rk_chunks = chunks;
+	rjob->task_count = n_chunks;
 
 	ret = drm_sched_job_init(&rjob->base, &file_priv->core_entity[ci],
 				 1, NULL, file->client_id);
 	if (ret)
 		goto out_put_job;
 
-	rjob->task_count = 1; /* one PC program per core drives its subcore range */
 	rjob->tasks = NULL;
-	rjob->rk_regcmd_addr = regcmd_addr;
-	rjob->rk_regcfg_amount = regcfg_amount;
-	rjob->rk_first_int_mask = first_int_mask;
-	rjob->rk_last_int_mask = last_int_mask;
-	rjob->rk_tn = tn;
 	rjob->rk_task_base_addr = args->task_base_addr;
 	rjob->rk_pp_en = (args->flags & RKNPU_JOB_PINGPONG) ? 1 : 0;
 
@@ -906,7 +960,7 @@ int rkopnu_ioctl_submit(struct drm_device *dev, void *data, struct drm_file *fil
 
 	if (rjob->inference_done_fence) {
 		long tout = dma_fence_wait_timeout(rjob->inference_done_fence,
-						   false, msecs_to_jiffies(5000));
+						   false, msecs_to_jiffies(JOB_TIMEOUT_MS + 2000));
 		if (tout <= 0) {
 			drm_warn(dev, "rkopnu: submit wait unfinished (%ld)\n", tout);
 			ret = tout == 0 ? -ETIMEDOUT : (int)tout;
@@ -923,6 +977,13 @@ int rkopnu_ioctl_submit(struct drm_device *dev, void *data, struct drm_file *fil
 	args->task_counter = args->task_number;
 	ret = 0;
 	goto out_put_job;
+
+out_unmap:
+	kvfree(chunks);
+	drm_gem_vunmap(task_gem, &map);
+	dma_resv_unlock(task_gem->resv);
+	drm_gem_object_put(task_gem);
+	return ret;
 
 out_cleanup:
 	if (ret)

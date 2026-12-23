@@ -15,6 +15,15 @@ struct rocket_task {
 	u32 regcmd_count;
 };
 
+struct rkopnu_chunk {
+	u32 regcmd_addr;
+	u32 regcfg_amount;
+	u32 first_int_mask;
+	u32 last_int_mask;
+	u32 ts;
+	u32 tn;
+};
+
 #include "rknpu_ioctl.h"
 
 struct rocket_job {
@@ -32,15 +41,12 @@ struct rocket_job {
 	u32 task_count;
 	u32 next_task_idx;
 
-	/* rkopnu: pre-validated PC program scalars copied out of the task BO
+	/* rkopnu: pre-validated <=4095-task PC chunks copied out of the task BO
 	 * before rocket_job_push() so task_gem can be unmapped immediately. */
-	u32 rk_regcmd_addr;
-	u32 rk_regcfg_amount;
-	u32 rk_first_int_mask;
-	u32 rk_last_int_mask;
-	u32 rk_tn;
+	struct rkopnu_chunk *rk_chunks;
 	u64 rk_task_base_addr;
 	u32 rk_pp_en;
+	u32 rk_dbg_want_mask;	/* rkopnu trace: last task int_mask of the chunk in flight */
 	u32 timeout_count;
 
 	/* Fence to be signaled by drm-sched once its done with the job */
