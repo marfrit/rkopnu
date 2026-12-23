@@ -32,6 +32,8 @@ rocket_iommu_domain_destroy(struct kref *kref)
 {
 	struct rocket_iommu_domain *domain = container_of(kref, struct rocket_iommu_domain, kref);
 
+	drm_mm_takedown(&domain->mm);
+	mutex_destroy(&domain->mm_lock);
 	iommu_domain_free(domain->domain);
 	domain->domain = NULL;
 	kfree(domain);
@@ -41,6 +43,7 @@ static struct rocket_iommu_domain*
 rocket_iommu_domain_create(struct device *dev)
 {
 	struct rocket_iommu_domain *domain = kmalloc_obj(*domain);
+	u64 start, end;
 	void *err;
 
 	if (!domain)
@@ -52,31 +55,19 @@ rocket_iommu_domain_create(struct device *dev)
 		kfree(domain);
 		return err;
 	}
+	start = domain->domain->geometry.aperture_start;
+	end = domain->domain->geometry.aperture_end;
+	drm_mm_init(&domain->mm, start, end - start + 1);
+	mutex_init(&domain->mm_lock);
 	kref_init(&domain->kref);
 
 	return domain;
 }
 
-/*
- * rkopnu multi-domain: get-or-create the domain for domain_id in this fd's
- * pool. Out-of-range or negative ids (old callers, or a malformed vendor
- * struct) fall back to domain 0 rather than erroring -- domain 0 always
- * exists once anything has been allocated, matching the pre-multi-domain
- * behaviour for callers that never think about domain ids at all.
- *
- * iommu_paging_domain_alloc() can sleep, so the allocation itself happens
- * outside domains_lock; the lock only guards the pool array's slot
- * install/lookup. That opens a create-create race between two threads
- * requesting the same not-yet-existing domain id concurrently, handled by
- * re-checking the slot after allocating and discarding the loser's spare
- * domain via rocket_iommu_domain_put() (kref drops straight to 0, since
- * nothing else has seen it yet).
- */
 struct rocket_iommu_domain *
 rocket_iommu_domain_get(struct rocket_file_priv *rocket_priv, s32 domain_id)
 {
 	struct rocket_iommu_domain *domain, *candidate;
-	u64 start, end;
 
 	if (domain_id < 0 || domain_id >= ROCKET_MAX_IOMMU_DOMAINS)
 		domain_id = 0;
@@ -94,10 +85,6 @@ rocket_iommu_domain_get(struct rocket_file_priv *rocket_priv, s32 domain_id)
 		return candidate;
 
 	candidate->id = domain_id;
-	start = candidate->domain->geometry.aperture_start;
-	end = candidate->domain->geometry.aperture_end;
-	drm_mm_init(&candidate->mm, start, end - start + 1);
-	mutex_init(&candidate->mm_lock);
 
 	mutex_lock(&rocket_priv->domains_lock);
 	domain = rocket_priv->domains[domain_id];
@@ -110,8 +97,6 @@ rocket_iommu_domain_get(struct rocket_file_priv *rocket_priv, s32 domain_id)
 	}
 
 	rocket_priv->domains[domain_id] = candidate;
-	/* Caller's reference, on top of the pool's own (kref=1 from create,
-	 * dropped by rocket_iommu_domains_close() at postclose). */
 	kref_get(&candidate->kref);
 	mutex_unlock(&rocket_priv->domains_lock);
 
@@ -142,16 +127,8 @@ rocket_iommu_domains_close(struct rocket_file_priv *rocket_priv)
 			continue;
 
 		rocket_priv->domains[i] = NULL;
-
-		/*
-		 * Safe only because DRM core has already released this file's
-		 * GEM objects before calling .postclose (rocket_postclose()
-		 * calls us), so every domain's drm_mm is provably empty here --
-		 * same invariant the original single-domain code relied on for
-		 * its drm_mm_takedown() at postclose.
-		 */
-		drm_mm_takedown(&domain->mm);
-		mutex_destroy(&domain->mm_lock);
+		/* drm_mm_takedown() and mutex_destroy() run in rocket_iommu_domain_destroy()
+		 * once every BO, VMA, PRIME dma-buf, and in-flight job has dropped its kref. */
 		rocket_iommu_domain_put(domain);
 	}
 }
@@ -234,18 +211,27 @@ static const struct drm_driver rocket_drm_driver = {
 
 static int rocket_probe(struct platform_device *pdev)
 {
+	unsigned int core;
 	int ret;
 
 	if (rdev == NULL) {
-		/* First core probing, initialize DRM device. */
-		rdev = rocket_device_init(drm_dev, &rocket_drm_driver);
-		if (IS_ERR(rdev)) {
+		/* First core probing, initialize DRM device (registered once all cores ready). */
+		struct rocket_device *new_rdev = rocket_device_init(drm_dev, &rocket_drm_driver);
+
+		if (IS_ERR(new_rdev)) {
 			dev_err(&pdev->dev, "failed to initialize rocket device\n");
-			return PTR_ERR(rdev);
+			return PTR_ERR(new_rdev);
 		}
+		rdev = new_rdev;
 	}
 
-	unsigned int core = rdev->num_cores;
+	/* Find a free core slot */
+	for (core = 0; core < rdev->max_cores; core++) {
+		if (rdev->cores[core].dev == NULL)
+			break;
+	}
+	if (core >= rdev->max_cores)
+		return -ENOSPC;
 
 	dev_set_drvdata(&pdev->dev, rdev);
 
@@ -253,34 +239,39 @@ static int rocket_probe(struct platform_device *pdev)
 	rdev->cores[core].dev = &pdev->dev;
 	rdev->cores[core].index = core;
 
-	rdev->num_cores++;
-
 	ret = rocket_core_init(&rdev->cores[core]);
 	if (ret) {
-		rdev->num_cores--;
-
+		rdev->cores[core].dev = NULL;
 		if (rdev->num_cores == 0) {
 			rocket_device_fini(rdev);
 			rdev = NULL;
 		}
-
 		return ret;
 	}
 
-	/*
-	 * PD_NPU1/PD_NPU2 (cores 1/2) are genpd subdomains of core 0's
-	 * PD_NPUTOP, which owns the shared NPU NIU/interconnect. Gating a
-	 * subdomain concurrently with or independently of PD_NPUTOP races the
-	 * shared idle-request/QoS handshake and faults with an async SError
-	 * under sustained load. Link the subordinate cores to core 0 so
-	 * PD_NPUTOP resumes before, and suspends strictly after, NPU1/NPU2,
-	 * gating the block as a unit.
-	 */
-	if (core > 0)
-		device_link_add(rdev->cores[core].dev, rdev->cores[0].dev,
-				DL_FLAG_PM_RUNTIME | DL_FLAG_STATELESS);
+	rdev->num_cores++;
 
-	return ret;
+	if (core > 0 && rdev->cores[0].dev)
+		device_link_add(rdev->cores[core].dev, rdev->cores[0].dev,
+				DL_FLAG_PM_RUNTIME | DL_FLAG_STATELESS |
+				DL_FLAG_AUTOREMOVE_CONSUMER);
+
+	if (!rdev->registered && rdev->num_cores == rdev->max_cores) {
+		ret = drm_dev_register(&rdev->ddev, 0);
+		if (ret) {
+			rocket_core_fini(&rdev->cores[core]);
+			rdev->cores[core].dev = NULL;
+			rdev->num_cores--;
+			if (rdev->num_cores == 0) {
+				rocket_device_fini(rdev);
+				rdev = NULL;
+			}
+			return ret;
+		}
+		rdev->registered = true;
+	}
+
+	return 0;
 }
 
 static int find_core_for_dev(struct device *dev);
@@ -293,7 +284,13 @@ static void rocket_remove(struct platform_device *pdev)
 	if (core < 0)
 		return;
 
+	if (rdev->registered) {
+		drm_dev_unregister(&rdev->ddev);
+		rdev->registered = false;
+	}
+
 	rocket_core_fini(&rdev->cores[core]);
+	rdev->cores[core].dev = NULL;
 	rdev->num_cores--;
 
 	if (rdev->num_cores == 0) {
@@ -313,7 +310,9 @@ static int find_core_for_dev(struct device *dev)
 {
 	struct rocket_device *rdev = dev_get_drvdata(dev);
 
-	for (unsigned int core = 0; core < rdev->num_cores; core++) {
+	if (!rdev)
+		return -1;
+	for (unsigned int core = 0; core < rdev->max_cores; core++) {
 		if (dev == rdev->cores[core].dev)
 			return core;
 	}
@@ -323,19 +322,14 @@ static int find_core_for_dev(struct device *dev)
 
 static int rocket_device_runtime_resume(struct device *dev)
 {
-	struct rocket_device *rdev = dev_get_drvdata(dev);
 	int core = find_core_for_dev(dev);
-	int err = 0;
 
 	if (core < 0)
 		return -ENODEV;
 
-	err = clk_bulk_prepare_enable(ARRAY_SIZE(rdev->cores[core].clks), rdev->cores[core].clks);
-	if (err) {
-		dev_err(dev, "failed to enable (%d) clocks for core %d\n", err, core);
-		return err;
-	}
-
+	/* Clocks are kept prepared/enabled for the lifetime of the binding in
+	 * rocket_core_init() (disabled via devm action on unbind) so runtime
+	 * resume/suspend does not double-enable or leak clock refcounts. */
 	return 0;
 }
 
@@ -349,8 +343,6 @@ static int rocket_device_runtime_suspend(struct device *dev)
 
 	if (!rocket_job_is_idle(&rdev->cores[core]))
 		return -EBUSY;
-
-	clk_bulk_disable_unprepare(ARRAY_SIZE(rdev->cores[core].clks), rdev->cores[core].clks);
 
 	return 0;
 }
@@ -382,11 +374,18 @@ static struct platform_driver rocket_driver = {
 
 static int __init rocket_register(void)
 {
+	int ret;
+
 	drm_dev = platform_device_register_simple("rknn", -1, NULL, 0);
 	if (IS_ERR(drm_dev))
 		return PTR_ERR(drm_dev);
 
-	return platform_driver_register(&rocket_driver);
+	ret = platform_driver_register(&rocket_driver);
+	if (ret) {
+		platform_device_unregister(drm_dev);
+		drm_dev = NULL;
+	}
+	return ret;
 }
 
 static void __exit rocket_unregister(void)

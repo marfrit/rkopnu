@@ -19,6 +19,8 @@ struct rocket_device {
 
 	struct rocket_core *cores;
 	unsigned int num_cores;
+	unsigned int max_cores;
+	bool registered;
 
 	/*
 	 * The three RK3588 NPU cores (PD_NPUTOP/core 0, PD_NPU1/core 1,

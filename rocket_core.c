@@ -12,8 +12,11 @@
 #include <linux/pm_runtime.h>
 #include <linux/of_platform.h>
 #include <linux/reset.h>
+#include <linux/interrupt.h>
 
 #include "rocket_core.h"
+#include "rocket_device.h"
+#include "rocket_drv.h"
 #include "rocket_job.h"
 
 static const char * const rocket_opp_clk_names[] = { "npu", NULL };
@@ -112,13 +115,9 @@ int rocket_core_init(struct rocket_core *core)
 		return err;
 
 	core->iommu_group = iommu_group_get(dev);
+	if (!core->iommu_group)
+		return -EPROBE_DEFER;
 
-	/*
-	 * Look up the struct device for this core's rockchip-iommu so the
-	 * whole-unit power-down path (rocket_device_pm_put()) can confirm it
-	 * has actually finished its own (asynchronous) runtime suspend before
-	 * letting any power domain gate. See the comment there for why.
-	 */
 	{
 		struct device_node *iommu_np;
 		struct platform_device *iommu_pdev;
@@ -136,21 +135,17 @@ int rocket_core_init(struct rocket_core *core)
 
 	err = rocket_job_init(core);
 	if (err) {
+		if (core->iommu_dev) {
+			put_device(core->iommu_dev);
+			core->iommu_dev = NULL;
+		}
 		iommu_group_put(core->iommu_group);
 		core->iommu_group = NULL;
 		return err;
 	}
 
 	pm_runtime_use_autosuspend(dev);
-
-	/*
-	 * As this NPU will be most often used as part of a media pipeline that
-	 * ends presenting in a display, choose 50 ms (~3 frames at 60Hz) as an
-	 * autosuspend delay as that will keep the device powered up while the
-	 * pipeline is running.
-	 */
 	pm_runtime_set_autosuspend_delay(dev, 50);
-
 	pm_runtime_enable(dev);
 
 	err = pm_runtime_resume_and_get(dev);
@@ -158,10 +153,10 @@ int rocket_core_init(struct rocket_core *core)
 		rocket_core_fini(core);
 		return err;
 	}
+	core->pm_held = true;
 
 	err = dev_pm_opp_set_rate(dev, 1000000000);
 	if (err) {
-		pm_runtime_put_autosuspend(dev);
 		rocket_core_fini(core);
 		return dev_err_probe(dev, err,
 				     "failed to set NPU OPP rate for core %d\n", core->index);
@@ -214,8 +209,29 @@ int rocket_core_init(struct rocket_core *core)
 
 void rocket_core_fini(struct rocket_core *core)
 {
+	/* Stop IRQs and scheduler before tearing down IOMMU / PM state. */
+	if (core->irq >= 0) {
+		devm_free_irq(core->dev, core->irq, core);
+		core->irq = -1;
+	}
+	rocket_job_fini(core);
+
+	scoped_guard(mutex, &core->job_lock) {
+		if (core->attached_domain) {
+			struct rocket_iommu_domain *old = core->attached_domain;
+
+			scoped_guard(mutex, &core->rdev->pm_lock)
+				iommu_detach_group(NULL, core->iommu_group);
+			core->attached_domain = NULL;
+			rocket_iommu_domain_put(old);
+		}
+	}
+
 	/* Balance the permanent never-gate reference taken in rocket_core_init(). */
-	pm_runtime_put_noidle(core->dev);
+	if (core->pm_held) {
+		pm_runtime_put_noidle(core->dev);
+		core->pm_held = false;
+	}
 
 	pm_runtime_dont_use_autosuspend(core->dev);
 	pm_runtime_disable(core->dev);
@@ -223,9 +239,10 @@ void rocket_core_fini(struct rocket_core *core)
 		put_device(core->iommu_dev);
 		core->iommu_dev = NULL;
 	}
-	iommu_group_put(core->iommu_group);
-	core->iommu_group = NULL;
-	rocket_job_fini(core);
+	if (core->iommu_group) {
+		iommu_group_put(core->iommu_group);
+		core->iommu_group = NULL;
+	}
 }
 
 void rocket_core_reset(struct rocket_core *core)

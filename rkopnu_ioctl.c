@@ -96,7 +96,7 @@ int rkopnu_ioctl_mem_create(struct drm_device *dev, void *data, struct drm_file 
 		bo->domain = NULL;
 		goto err;
 	}
-	bo->size = args->size;
+	bo->size = gem->size;
 	bo->offset = 0;
 
 	sgt = drm_gem_shmem_get_pages_sgt(shmem);
@@ -110,31 +110,36 @@ int rkopnu_ioctl_mem_create(struct drm_device *dev, void *data, struct drm_file 
 					 PAGE_SIZE, 0, 0);
 	mutex_unlock(&bo->domain->mm_lock);
 	if (ret) {
-		/* Most likely IOMMU VA-aperture exhaustion/fragmentation over a
-		 * long-lived server (the "works for one, dies after N" mode at
-		 * large contexts), or genuine exhaustion of this domain's ~4GiB
-		 * budget if userspace kept packing it past capacity. Log the
-		 * domain id too now that there's more than one. (Fable review,
-		 * risk 3.) */
 		dev_warn(dev->dev, "rkopnu: MEM_CREATE VA insert failed (%d) for %llu bytes (domain %d)\n",
 			 ret, (unsigned long long)bo->size, bo->domain->id);
 		goto err_put_domain;
 	}
 
-	ret = iommu_map_sgtable(bo->domain->domain, bo->mm.start, shmem->sgt,
-				IOMMU_READ | IOMMU_WRITE);
-	if (ret < 0 || (u64)ret < args->size) {
-		ret = -ENOMEM;
-		goto err_remove_node;
+	{
+		ssize_t mapped = iommu_map_sgtable(bo->domain->domain, bo->mm.start,
+						   shmem->sgt,
+						   IOMMU_READ | IOMMU_WRITE);
+		if (mapped < 0) {
+			ret = (int)mapped;
+			goto err_remove_node;
+		}
+		if ((size_t)mapped < bo->size) {
+			if (mapped > 0)
+				iommu_unmap(bo->domain->domain, bo->mm.start, (size_t)mapped);
+			ret = -ENOMEM;
+			goto err_remove_node;
+		}
+		bo->size = (size_t)mapped;
 	}
-	bo->size = ret;
 
 	ret = drm_gem_handle_create(file, gem, &args->handle);
 	if (ret)
 		goto err_unmap;
 
 	args->dma_addr = bo->mm.start;
-	args->obj_addr = (u64)(uintptr_t)gem;
+	/* Return the per-drm_file GEM handle as the opaque cookie instead of a
+	 * raw kernel pointer (avoids KASLR disclosure and arbitrary-pointer UAPI). */
+	args->obj_addr = (u64)args->handle;
 	args->size = bo->size;
 
 	drm_gem_object_put(gem);
@@ -190,23 +195,26 @@ int rkopnu_ioctl_mem_destroy(struct drm_device *dev, void *data, struct drm_file
 	return drm_gem_handle_delete(file, args->handle);
 }
 
-/* MEM_SYNC: CPU<->device cache sync. obj_addr is the opaque gem pointer. */
+/* MEM_SYNC: CPU<->device cache sync. obj_addr carries the opaque per-file GEM handle. */
 int rkopnu_ioctl_mem_sync(struct drm_device *dev, void *data, struct drm_file *file)
 {
 	struct rknpu_mem_sync *args = data;
-	struct drm_gem_object *gem = (struct drm_gem_object *)(uintptr_t)args->obj_addr;
+	struct drm_gem_object *gem;
 	struct rocket_gem_object *bo;
 
-	if (!gem)
+	if (!args->obj_addr || args->obj_addr > U32_MAX)
 		return -EINVAL;
+	gem = drm_gem_object_lookup(file, (u32)args->obj_addr);
+	if (!gem)
+		return -ENOENT;
 	bo = to_rocket_bo(gem);
-	if (!bo->base.sgt)
-		return 0;
-
-	if (args->flags & RKNPU_MEM_SYNC_TO_DEVICE)
-		dma_sync_sgtable_for_device(dev->dev, bo->base.sgt, DMA_TO_DEVICE);
-	if (args->flags & RKNPU_MEM_SYNC_FROM_DEVICE)
-		dma_sync_sgtable_for_cpu(dev->dev, bo->base.sgt, DMA_FROM_DEVICE);
+	if (bo->base.sgt) {
+		if (args->flags & RKNPU_MEM_SYNC_TO_DEVICE)
+			dma_sync_sgtable_for_device(dev->dev, bo->base.sgt, DMA_TO_DEVICE);
+		if (args->flags & RKNPU_MEM_SYNC_FROM_DEVICE)
+			dma_sync_sgtable_for_cpu(dev->dev, bo->base.sgt, DMA_FROM_DEVICE);
+	}
+	drm_gem_object_put(gem);
 
 	return 0;
 }

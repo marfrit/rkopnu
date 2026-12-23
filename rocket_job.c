@@ -16,6 +16,7 @@
 #include "rocket_drv.h"
 #include "rocket_job.h"
 #include "rocket_registers.h"
+#include <linux/dma-resv.h>
 #include <linux/iosys-map.h>
 #include <linux/bitops.h>
 #include <drm/drm_gem_shmem_helper.h>
@@ -98,11 +99,11 @@ rocket_copy_tasks(struct drm_device *dev,
 		return -ENOMEM;
 	}
 
-	for (int i = 0; i < rjob->task_count; i++) {
+	for (u32 i = 0; i < rjob->task_count; i++) {
 		struct drm_rocket_task task = {0};
 
 		if (copy_from_user(&task,
-				   u64_to_user_ptr(job->tasks) + i * job->task_struct_size,
+				   u64_to_user_ptr(job->tasks) + (size_t)i * job->task_struct_size,
 				   sizeof(task))) {
 			drm_dbg(dev, "Failed to copy incoming tasks\n");
 			ret = -EFAULT;
@@ -123,40 +124,18 @@ rocket_copy_tasks(struct drm_device *dev,
 
 fail:
 	kvfree(rjob->tasks);
+	rjob->tasks = NULL;
 	return ret;
 }
 
 static void rocket_job_hw_submit(struct rocket_core *core, struct rocket_job *job)
 {
 	unsigned int extra_bit;
-	int ci = core->index;
-	int ts, tn;
-	struct rknpu_task *first, *last;
 
 	if (atomic_read(&core->reset.pending))
 		return;
 
-	job->next_task_idx++;
-
-	/* RK3588 (num_irqs>1): per-core task range comes from subcore_task[] */
-	if (job->rk_use_core_num == 3) {
-		ts = job->rk_subcore[ci + 2].task_start;
-		tn = job->rk_subcore[ci + 2].task_number;
-	} else {
-		ts = job->rk_subcore[ci].task_start;
-		tn = job->rk_subcore[ci].task_number;
-	}
-	/* Fall back to the whole-job range if the subcore slot is empty or its
-	 * range escapes the job's declared [task_start, task_start+task_number).
-	 * Defends against reading an unfilled/garbage subcore_task[] slot, which
-	 * would index rk_tasks[] out of the vmap'd BO and oops. */
-	if (tn == 0 || ts < job->rk_task_start ||
-	    ts + tn > job->rk_task_start + job->rk_task_number) {
-		ts = job->rk_task_start;
-		tn = job->rk_task_number;
-	}
-	first = &job->rk_tasks[ts];
-	last = &job->rk_tasks[ts + tn - 1];
+	atomic_set(&core->irq_error, 0);
 
 	/* enable the PP pipeline (vendor rknpu enable writes = rocket CNA/CORE S_POINTER) */
 	rocket_pc_writel(core, BASE_ADDRESS, 0x1);
@@ -169,12 +148,12 @@ static void rocket_job_hw_submit(struct rocket_core *core, struct rocket_job *jo
 					    CORE_S_POINTER_POINTER_PP_MODE(1) | extra_bit);
 
 	/* PC program (vendor rknpu_job_subcore_commit_pc, rk3588: scale=2, extra=4, bits=12) */
-	rocket_pc_writel(core, BASE_ADDRESS, (u32)first->regcmd_addr);
+	rocket_pc_writel(core, BASE_ADDRESS, job->rk_regcmd_addr);
 	rocket_pc_writel(core, REGISTER_AMOUNTS,
-			 (first->regcfg_amount + 4 + 2 - 1) / 2 - 1);
-	rocket_pc_writel(core, INTERRUPT_MASK, last->int_mask);
-	rocket_pc_writel(core, INTERRUPT_CLEAR, first->int_mask);
-	rocket_pc_writel(core, TASK_CON, ((0x6 | job->rk_pp_en) << 12) | tn);
+			 (job->rk_regcfg_amount + 4 + 2 - 1) / 2 - 1);
+	rocket_pc_writel(core, INTERRUPT_MASK, job->rk_last_int_mask);
+	rocket_pc_writel(core, INTERRUPT_CLEAR, job->rk_first_int_mask);
+	rocket_pc_writel(core, TASK_CON, ((0x6 | job->rk_pp_en) << 12) | job->rk_tn);
 	rocket_pc_writel(core, TASK_DMA_BASE_ADDR, (u32)job->rk_task_base_addr);
 	rocket_pc_writel(core, OPERATION_ENABLE, 0x1);
 	rocket_pc_writel(core, OPERATION_ENABLE, 0x0);
@@ -214,24 +193,28 @@ static void rocket_attach_object_fences(struct drm_gem_object **bos,
 static int rocket_job_push(struct rocket_job *job)
 {
 	struct rocket_device *rdev = job->rdev;
-	struct drm_gem_object **bos;
+	size_t total_bos = (size_t)job->in_bo_count + (size_t)job->out_bo_count;
+	struct drm_gem_object **bos = NULL;
 	struct ww_acquire_ctx acquire_ctx;
 	int ret = 0;
 
-	bos = kvmalloc_array(job->in_bo_count + job->out_bo_count, sizeof(void *),
-			     GFP_KERNEL);
-	memcpy(bos, job->in_bos, job->in_bo_count * sizeof(void *));
-	memcpy(&bos[job->in_bo_count], job->out_bos, job->out_bo_count * sizeof(void *));
+	if (total_bos > 0) {
+		bos = kvmalloc_array(total_bos, sizeof(void *), GFP_KERNEL);
+		if (!bos)
+			return -ENOMEM;
+		if (job->in_bo_count)
+			memcpy(bos, job->in_bos, (size_t)job->in_bo_count * sizeof(void *));
+		if (job->out_bo_count)
+			memcpy(&bos[job->in_bo_count], job->out_bos,
+			       (size_t)job->out_bo_count * sizeof(void *));
 
-	ret = drm_gem_lock_reservations(bos, job->in_bo_count + job->out_bo_count, &acquire_ctx);
-	if (ret)
-		goto err;
+		ret = drm_gem_lock_reservations(bos, total_bos, &acquire_ctx);
+		if (ret)
+			goto err;
+	}
 
 	scoped_guard(mutex, &rdev->sched_lock) {
-		drm_sched_job_arm(&job->base);
-
-		job->inference_done_fence = dma_fence_get(&job->base.s_fence->finished);
-
+		/* All fallible fence/dependency operations MUST precede drm_sched_job_arm(). */
 		ret = rocket_acquire_object_fences(job->in_bos, job->in_bo_count, &job->base, false);
 		if (ret)
 			goto err_unlock;
@@ -239,6 +222,10 @@ static int rocket_job_push(struct rocket_job *job)
 		ret = rocket_acquire_object_fences(job->out_bos, job->out_bo_count, &job->base, true);
 		if (ret)
 			goto err_unlock;
+
+		drm_sched_job_arm(&job->base);
+
+		job->inference_done_fence = dma_fence_get(&job->base.s_fence->finished);
 
 		kref_get(&job->refcount); /* put by scheduler job completion */
 
@@ -248,7 +235,8 @@ static int rocket_job_push(struct rocket_job *job)
 	rocket_attach_object_fences(job->out_bos, job->out_bo_count, job->inference_done_fence);
 
 err_unlock:
-	drm_gem_unlock_reservations(bos, job->in_bo_count + job->out_bo_count, &acquire_ctx);
+	if (total_bos > 0)
+		drm_gem_unlock_reservations(bos, total_bos, &acquire_ctx);
 err:
 	kvfree(bos);
 
@@ -304,8 +292,8 @@ static struct rocket_core *sched_to_core(struct rocket_device *rdev,
 {
 	unsigned int core;
 
-	for (core = 0; core < rdev->num_cores; core++) {
-		if (&rdev->cores[core].sched == sched)
+	for (core = 0; core < rdev->max_cores; core++) {
+		if (rdev->cores[core].dev && &rdev->cores[core].sched == sched)
 			return &rdev->cores[core];
 	}
 
@@ -347,51 +335,30 @@ static struct dma_fence *rocket_job_run(struct drm_sched_job *sched_job)
 	 * DMA traffic. See rocket_device_pm_get() in rocket_device.c.
 	 */
 	ret = rocket_device_pm_get(rdev);
-	if (ret < 0)
+	if (ret < 0) {
+		dma_fence_set_error(fence, ret);
+		dma_fence_signal(fence);
 		return fence;
-
-	/*
-	 * rkopnu perf: keep the IOMMU domain attached across jobs (the vendor
-	 * does); a per-submit attach/detach is a TLB flush * 2028 submits.
-	 * Re-attach only on a domain change. The attach/detach of attached_domain
-	 * is done under job_lock so it is serialized against the detach in
-	 * rocket_job_close() and rocket_reset() (Fable review).
-	 *
-	 * rkopnu multi-domain deadlock hardening: also serialize the actual
-	 * iommu_detach_group()/iommu_attach_group() calls against rdev->pm_lock
-	 * (the SAME lock rocket_device_pm_get()/put() above already use to
-	 * serialize power-unit resume/release across all 3 cores as a unit).
-	 * rk_iommu_attach_device()/rk_iommu_disable() (rockchip-iommu.c) do their
-	 * own clk_bulk_enable()/clk_bulk_disable() on the IOMMU submodule's
-	 * clocks, which share upstream PMU/clock-tree infrastructure with the
-	 * NPU cores' own power-domain resume -- the exact hazard class this file
-	 * already documents and handles for cross-core clock/power-domain gating
-	 * ("a sibling core's independent gating can race this core's in-flight
-	 * DMA traffic", rocket_device_pm_get() above). Without this, a domain
-	 * switch on one core's IOMMU submodule could race a power-unit
-	 * transition happening concurrently for another core, both touching the
-	 * shared NIU/PMU. Suspected root cause of the 30B/multi-domain prefill
-	 * hang seen in testing (D-state on dma_fence_default_wait, no TDR
-	 * recovery) -- not confirmed by live tracing (lockdown blocked
-	 * /proc/PID/stack), so this is a principled hardening measure pending
-	 * validation on the next reboot-test, not a proven fix.
-	 *
-	 * pm_lock is safe to take here: rocket_device_pm_get() above already
-	 * acquired and released it (it never holds pm_lock across its own
-	 * return), so this is a fresh, non-recursive acquisition. Lock order is
-	 * always job_lock -> pm_lock in this file (see rocket_reset() below,
-	 * updated the same way) -- never the reverse -- so no new AB-BA risk.
-	 */
+	}
 
 	scoped_guard(mutex, &core->job_lock) {
 		if (core->attached_domain != job->domain) {
+			struct rocket_iommu_domain *old = core->attached_domain;
+
 			scoped_guard(mutex, &rdev->pm_lock) {
-				if (core->attached_domain)
+				if (old)
 					iommu_detach_group(NULL, core->iommu_group);
 				attach_err = iommu_attach_group(job->domain->domain,
 								core->iommu_group);
 			}
-			core->attached_domain = attach_err ? NULL : job->domain;
+			if (attach_err) {
+				core->attached_domain = NULL;
+			} else {
+				kref_get(&job->domain->kref);
+				core->attached_domain = job->domain;
+			}
+			if (old)
+				rocket_iommu_domain_put(old);
 		}
 		if (!attach_err) {
 			core->in_flight_job = job;
@@ -399,13 +366,6 @@ static struct dma_fence *rocket_job_run(struct drm_sched_job *sched_job)
 		}
 	}
 
-	/*
-	 * On attach failure the job never reached hw_submit, so no IRQ will ever
-	 * complete it. Unwind the PM ref taken above and fail the fence now
-	 * instead of leaving a phantom "submitted" job to time out (which would
-	 * also leak the PM ref, since rocket_reset only unwinds when in_flight_job
-	 * is set). See Fable review.
-	 */
 	if (attach_err) {
 		rocket_device_pm_put(rdev);
 		dma_fence_set_error(fence, attach_err);
@@ -417,22 +377,24 @@ static struct dma_fence *rocket_job_run(struct drm_sched_job *sched_job)
 
 static void rocket_job_handle_irq(struct rocket_core *core)
 {
-	/*
-	 * No pm_runtime_mark_last_busy(core->dev) here: the whole-unit
-	 * release path (rocket_device_pm_put() -> rocket_device_pm_release_unit())
-	 * marks last-busy on every core right before its put, at the point
-	 * the last in-flight job anywhere actually completes. That is the
-	 * meaningful "unit went idle" timestamp for the shared autosuspend
-	 * delay, not this core's own completion time.
-	 */
-	rocket_pc_writel(core, OPERATION_ENABLE, 0x0);
-	rocket_pc_writel(core, INTERRUPT_CLEAR, 0xffffffff);
+	scoped_guard(mutex, &core->job_lock) {
+		if (!core->in_flight_job)
+			return;
 
-	scoped_guard(mutex, &core->job_lock)
-		if (core->in_flight_job) {
-			if (core->in_flight_job->next_task_idx < core->in_flight_job->task_count) {
-				rocket_job_hw_submit(core, core->in_flight_job);
-				return;
+		rocket_pc_writel(core, OPERATION_ENABLE, 0x0);
+		rocket_pc_writel(core, INTERRUPT_CLEAR, 0xffffffff);
+
+		{
+			int irq_err = atomic_xchg(&core->irq_error, 0);
+
+			if (!irq_err) {
+				core->in_flight_job->next_task_idx++;
+				if (core->in_flight_job->next_task_idx < core->in_flight_job->task_count) {
+					rocket_job_hw_submit(core, core->in_flight_job);
+					return;
+				}
+			} else {
+				dma_fence_set_error(core->in_flight_job->done_fence, irq_err);
 			}
 
 			/* rkopnu perf: leave the domain attached (see rocket_job_run) */
@@ -440,6 +402,7 @@ static void rocket_job_handle_irq(struct rocket_core *core)
 			rocket_device_pm_put(core->rdev);
 			core->in_flight_job = NULL;
 		}
+	}
 }
 
 static void
@@ -450,25 +413,21 @@ rocket_reset(struct rocket_core *core, struct drm_sched_job *bad)
 
 	drm_sched_stop(&core->sched, bad);
 
-	/*
-	 * Remaining interrupts have been handled, but we might still have
-	 * stuck jobs. Let's make sure the PM counters stay balanced by
-	 * manually calling pm_runtime_put_noidle().
-	 */
+	/* Synchronize any in-flight hard/threaded IRQ before touching state or
+	 * restarting the scheduler so a stale IRQ cannot complete the next job. */
+	disable_irq(core->irq);
+
 	scoped_guard(mutex, &core->job_lock) {
 		if (core->in_flight_job)
 			rocket_device_pm_put_noidle(core->rdev);
 
-		/* rkopnu multi-domain deadlock hardening: same rdev->pm_lock
-		 * serialization as rocket_job_run() above, and for the same
-		 * reason -- this detach must not race a power-unit transition
-		 * on the shared NIU/PMU either. rocket_device_pm_put_noidle()
-		 * just above already released pm_lock before returning, so
-		 * this is a fresh acquisition, not held across the call above. */
 		if (core->attached_domain) {
+			struct rocket_iommu_domain *old = core->attached_domain;
+
 			scoped_guard(mutex, &core->rdev->pm_lock)
 				iommu_detach_group(NULL, core->iommu_group);
 			core->attached_domain = NULL;
+			rocket_iommu_domain_put(old);
 		}
 
 		core->in_flight_job = NULL;
@@ -476,12 +435,16 @@ rocket_reset(struct rocket_core *core, struct drm_sched_job *bad)
 
 	/* Proceed with reset now. */
 	rocket_core_reset(core);
+	atomic_set(&core->irq_error, 0);
 
 	/* NPU has been reset, we can clear the reset pending bit. */
 	atomic_set(&core->reset.pending, 0);
 
-	/* Restart the scheduler */
-	drm_sched_start(&core->sched, 0);
+	enable_irq(core->irq);
+
+	/* Restart the scheduler, propagating -ETIMEDOUT to detached/bad jobs so
+	 * rkopnu_ioctl_submit() never reports false success on a reset job. */
+	drm_sched_start(&core->sched, -ETIMEDOUT);
 }
 
 static enum drm_gpu_sched_stat rocket_job_timedout(struct drm_sched_job *sched_job)
@@ -540,6 +503,10 @@ static irqreturn_t rocket_job_irq_handler(int irq, void *data)
 	WARN_ON(raw_status & PC_INTERRUPT_RAW_STATUS_DMA_READ_ERROR);
 	WARN_ON(raw_status & PC_INTERRUPT_RAW_STATUS_DMA_WRITE_ERROR);
 
+	if (raw_status & (PC_INTERRUPT_RAW_STATUS_DMA_READ_ERROR |
+			  PC_INTERRUPT_RAW_STATUS_DMA_WRITE_ERROR))
+		atomic_set(&core->irq_error, -EIO);
+
 	/* rkopnu: wake on ANY raw interrupt - librknnrt's matmul completion lands on
 	 * bits 30/31, not the DPU_0/1 bits (8/9) mainline rocket was RE'd against. */
 	if (!raw_status)
@@ -596,8 +563,6 @@ int rocket_job_init(struct rocket_core *core)
 	return 0;
 
 err_sched:
-	drm_sched_fini(&core->sched);
-
 	destroy_workqueue(core->reset.wq);
 	return ret;
 }
@@ -613,10 +578,16 @@ void rocket_job_fini(struct rocket_core *core)
 int rocket_job_open(struct rocket_file_priv *rocket_priv)
 {
 	struct rocket_device *rdev = rocket_priv->rdev;
-	struct drm_gpu_scheduler **scheds = kmalloc_objs(*scheds,
-							 rdev->num_cores);
-	unsigned int core;
+	struct drm_gpu_scheduler **scheds;
+	unsigned int core, inited = 0;
 	int ret;
+
+	if (rdev->num_cores == 0)
+		return -ENODEV;
+
+	scheds = kmalloc_objs(*scheds, rdev->num_cores);
+	if (!scheds)
+		return -ENOMEM;
 
 	for (core = 0; core < rdev->num_cores; core++)
 		scheds[core] = &rdev->cores[core].sched;
@@ -625,8 +596,13 @@ int rocket_job_open(struct rocket_file_priv *rocket_priv)
 				    DRM_SCHED_PRIORITY_NORMAL,
 				    scheds,
 				    rdev->num_cores, NULL);
-	if (WARN_ON(ret))
+	if (WARN_ON(ret)) {
+		kfree(scheds);
 		return ret;
+	}
+	/* When num_cores == 1, drm_sched_entity_init does not keep scheds. */
+	if (rocket_priv->sched_entity.sched_list != scheds)
+		kfree(scheds);
 
 	/* rkopnu: per-core entities so a SUBMIT can be pinned to the core
 	 * selected by core_mask (see rocket_file_priv::core_entity). */
@@ -636,8 +612,18 @@ int rocket_job_open(struct rocket_file_priv *rocket_priv)
 		ret = drm_sched_entity_init(&rocket_priv->core_entity[core],
 					    DRM_SCHED_PRIORITY_NORMAL,
 					    &sched, 1, NULL);
-		if (WARN_ON(ret))
+		if (WARN_ON(ret)) {
+			while (inited-- > 0)
+				drm_sched_entity_destroy(&rocket_priv->core_entity[inited]);
+			{
+				struct drm_gpu_scheduler **sl = rocket_priv->sched_entity.sched_list;
+
+				drm_sched_entity_destroy(&rocket_priv->sched_entity);
+				kfree(sl);
+			}
 			return ret;
+		}
+		inited++;
 	}
 
 	return 0;
@@ -647,37 +633,36 @@ void rocket_job_close(struct rocket_file_priv *rocket_priv)
 {
 	struct rocket_device *rdev = rocket_priv->rdev;
 	struct drm_sched_entity *entity = &rocket_priv->sched_entity;
+	struct drm_gpu_scheduler **sched_list;
 	unsigned int core, i;
 
 	for (core = 0; core < rdev->num_cores && core < 3; core++)
 		drm_sched_entity_destroy(&rocket_priv->core_entity[core]);
 
-	kfree(entity->sched_list);
+	sched_list = entity->sched_list;
 	drm_sched_entity_destroy(entity);
+	kfree(sched_list);
 
-	/*
-	 * The attach-once optimization (rocket_job_run) leaves this file's IOMMU
-	 * domain attached to whatever cores last ran its jobs, detaching only on
-	 * reset. The entities are now destroyed so no further jobs will run;
-	 * detach the domain from any core still holding it before rocket_postclose
-	 * frees it. Skipping this frees the domain while it is still attached
-	 * (rk_iommu_domain_free WARN) and leaves core->attached_domain dangling ->
-	 * use-after-free / panic when the next client's job touches it.
-	 *
-	 * rkopnu multi-domain: a core's attached_domain can now be any one of
-	 * this fd's (up to 16) domains, not the single one it used to have --
-	 * check them all. A core can only ever have one domain attached at a
-	 * time, so at most one of these can match; break once found.
-	 */
-	for (core = 0; core < rdev->num_cores; core++) {
+	for (core = 0; core < rdev->max_cores; core++) {
 		struct rocket_core *rcore = &rdev->cores[core];
+
+		if (!rcore->dev)
+			continue;
 
 		scoped_guard(mutex, &rcore->job_lock) {
 			for (i = 0; i < ROCKET_MAX_IOMMU_DOMAINS; i++) {
 				if (rocket_priv->domains[i] &&
 				    rcore->attached_domain == rocket_priv->domains[i]) {
-					iommu_detach_group(NULL, rcore->iommu_group);
+					/* Never detach while DMA is actively in flight; the kref
+					 * owned by rcore->attached_domain keeps the domain alive
+					 * until replaced, reset, or rocket_core_fini(). */
+					if (rcore->in_flight_job &&
+					    rcore->in_flight_job->domain == rcore->attached_domain)
+						break;
+					scoped_guard(mutex, &rdev->pm_lock)
+						iommu_detach_group(NULL, rcore->iommu_group);
 					rcore->attached_domain = NULL;
+					rocket_iommu_domain_put(rocket_priv->domains[i]);
 					break;
 				}
 			}
@@ -788,7 +773,7 @@ int rocket_ioctl_submit(struct drm_device *dev, void *data, struct drm_file *fil
 
 	for (i = 0; i < args->job_count; i++) {
 		if (copy_from_user(&jobs[i],
-				   u64_to_user_ptr(args->jobs) + i * args->job_struct_size,
+				   u64_to_user_ptr(args->jobs) + (size_t)i * args->job_struct_size,
 				   sizeof(*jobs))) {
 			ret = -EFAULT;
 			drm_dbg(dev, "Failed to copy incoming job array\n");
@@ -797,8 +782,11 @@ int rocket_ioctl_submit(struct drm_device *dev, void *data, struct drm_file *fil
 	}
 
 
-	for (i = 0; i < args->job_count; i++)
-		rocket_ioctl_submit_job(dev, file, &jobs[i]);
+	for (i = 0; i < args->job_count; i++) {
+		ret = rocket_ioctl_submit_job(dev, file, &jobs[i]);
+		if (ret)
+			goto exit;
+	}
 
 exit:
 	kvfree(jobs);
@@ -806,14 +794,6 @@ exit:
 	return ret;
 }
 
-/*
- * rkopnu Phase 3: the rknpu RKNPU_SUBMIT ioctl. Reads the rknpu_task[] out of
- * the task BO (obj_addr handed back by MEM_CREATE), translates each into a
- * rocket_task (regcmd_addr->regcmd, regcfg_amount->regcmd_count -- same RK3588
- * PC register-command format rocket_job_hw_submit already drives), pushes onto
- * rocket's drm_sched, and blocks until the NPU IRQ completes it (the rknpu ABI
- * is synchronous). Single-core first cut; core_mask multi-core is Phase 3b.
- */
 int rkopnu_ioctl_submit(struct drm_device *dev, void *data, struct drm_file *file)
 {
 	struct rocket_device *rdev = to_rocket_device(dev);
@@ -823,86 +803,98 @@ int rkopnu_ioctl_submit(struct drm_device *dev, void *data, struct drm_file *fil
 	struct rknpu_task *tasks;
 	struct rocket_job *rjob;
 	struct iosys_map map;
-	int ret;
+	u32 ts, tn, use_core_num;
+	u32 regcmd_addr, regcfg_amount, first_int_mask, last_int_mask;
+	size_t max_tasks;
+	int ci, ret;
 
 	if (args->task_number == 0)
 		return 0;
 
-	task_gem = (struct drm_gem_object *)(uintptr_t)args->task_obj_addr;
-	if (!task_gem)
+	use_core_num = hweight32(args->core_mask & 0x7);
+	if (use_core_num > 1)
+		return -EOPNOTSUPP;
+
+	if (!args->task_obj_addr || args->task_obj_addr > U32_MAX)
 		return -EINVAL;
 
-	/*
-	 * task_obj_addr is a raw kernel pointer handed back by MEM_CREATE; take a
-	 * reference so a concurrent MEM_DESTROY / fd close can't free the BO under
-	 * the vmap and the in-flight rk_tasks deref (Fable review). vmap only pins
-	 * pages, not the gem object.
-	 */
-	drm_gem_object_get(task_gem);
+	task_gem = drm_gem_object_lookup(file, (u32)args->task_obj_addr);
+	if (!task_gem)
+		return -ENOENT;
 
-	/* Map the task BO for this submit only. librknnrt drives the 3 cores from
-	 * concurrent threads, each with its own task BO, so a shared per-file vmap
-	 * cache races (one thread's vunmap strands another's in-flight rk_tasks).
-	 * The ioctl blocks on the fence below until the job completes, so this
-	 * per-submit mapping stays valid across the worker's hw_submit. */
-	ret = drm_gem_vmap(task_gem, &map);
+	ci = rknpu_wait_core_index(args->core_mask);
+	if (ci >= rdev->num_cores)
+		ci = 0;
+
+	ret = dma_resv_lock_interruptible(task_gem->resv, NULL);
 	if (ret) {
 		drm_gem_object_put(task_gem);
 		return ret;
 	}
+	ret = drm_gem_vmap(task_gem, &map);
+	if (ret) {
+		dma_resv_unlock(task_gem->resv);
+		drm_gem_object_put(task_gem);
+		return ret;
+	}
 	tasks = (struct rknpu_task *)map.vaddr;
+	max_tasks = task_gem->size / sizeof(struct rknpu_task);
+
+	/* Select and bounds-check the per-core task slice while the task BO is mapped,
+	 * then copy the needed PC register scalars into rjob and unmap immediately so a
+	 * timeout can never leave rjob dangling into an unmapped BO. */
+	ts = args->subcore_task[ci].task_start;
+	tn = args->subcore_task[ci].task_number;
+	if (tn == 0 || ts < args->task_start ||
+	    (u64)ts + tn > (u64)args->task_start + args->task_number) {
+		ts = args->task_start;
+		tn = args->task_number;
+	}
+	if (tn == 0 || tn > PC_TASK_CON_TASK_NUMBER__MASK ||
+	    (u64)ts + tn > max_tasks) {
+		drm_gem_vunmap(task_gem, &map);
+		dma_resv_unlock(task_gem->resv);
+		drm_gem_object_put(task_gem);
+		return -EINVAL;
+	}
+
+	regcmd_addr = (u32)tasks[ts].regcmd_addr;
+	regcfg_amount = tasks[ts].regcfg_amount;
+	first_int_mask = tasks[ts].int_mask;
+	last_int_mask = tasks[ts + tn - 1].int_mask;
+
+	drm_gem_vunmap(task_gem, &map);
+	dma_resv_unlock(task_gem->resv);
+	drm_gem_object_put(task_gem);
+
+	if (regcfg_amount > U32_MAX - 5)
+		return -EINVAL;
 
 	rjob = kzalloc_obj(*rjob);
-	if (!rjob) {
-		ret = -ENOMEM;
-		goto out_vunmap;
-	}
+	if (!rjob)
+		return -ENOMEM;
 	kref_init(&rjob->refcount);
 	rjob->rdev = rdev;
 
-	/* Pin to the physical core selected by core_mask so hw_submit reads the
-	 * matching subcore_task[] slot (see rocket_file_priv::core_entity). */
-	{
-		int ci = rknpu_wait_core_index(args->core_mask);
-
-		if (ci >= rdev->num_cores)
-			ci = 0;
-		ret = drm_sched_job_init(&rjob->base, &file_priv->core_entity[ci],
-					 1, NULL, file->client_id);
-	}
+	ret = drm_sched_job_init(&rjob->base, &file_priv->core_entity[ci],
+				 1, NULL, file->client_id);
 	if (ret)
 		goto out_put_job;
 
 	rjob->task_count = 1; /* one PC program per core drives its subcore range */
 	rjob->tasks = NULL;
-	rjob->rk_tasks = tasks;
-	memcpy(rjob->rk_subcore, args->subcore_task, sizeof(rjob->rk_subcore));
-	rjob->rk_core_mask = args->core_mask;
-	rjob->rk_use_core_num = hweight32(args->core_mask & 0x7);
+	rjob->rk_regcmd_addr = regcmd_addr;
+	rjob->rk_regcfg_amount = regcfg_amount;
+	rjob->rk_first_int_mask = first_int_mask;
+	rjob->rk_last_int_mask = last_int_mask;
+	rjob->rk_tn = tn;
 	rjob->rk_task_base_addr = args->task_base_addr;
-	rjob->rk_task_start = args->task_start;
-	rjob->rk_task_number = args->task_number;
 	rjob->rk_pp_en = (args->flags & RKNPU_JOB_PINGPONG) ? 1 : 0;
 
 	rjob->in_bo_count = 0;
 	rjob->out_bo_count = 0;
-	/*
-	 * rkopnu multi-domain: this is the field librknnrt actually threads
-	 * through from rknn_matmul_info.iommu_domain_id at rknn_matmul_create()
-	 * time, for the *same* matmul context whose weight buffer was created
-	 * against that domain id via MEM_CREATE. Honoring it here is what
-	 * makes rocket_job_run()'s existing "reattach only on domain change"
-	 * logic (rocket_job.c) actually switch domains instead of always
-	 * seeing the same one.
-	 */
 	rjob->domain = rocket_iommu_domain_get(file_priv, (s32)args->iommu_domain_id);
 	if (IS_ERR(rjob->domain)) {
-		/* drm_sched_job_init() already succeeded above (this check runs
-		 * after it), so unlike the two out_put_job jumps elsewhere in
-		 * this function, this one must go through out_cleanup so
-		 * drm_sched_job_cleanup() actually runs -- straight to
-		 * out_put_job here would skip it and leak/imbalance whatever
-		 * job_init set up. */
 		ret = PTR_ERR(rjob->domain);
 		rjob->domain = NULL;
 		goto out_cleanup;
@@ -912,41 +904,17 @@ int rkopnu_ioctl_submit(struct drm_device *dev, void *data, struct drm_file *fil
 	if (ret)
 		goto out_cleanup;
 
-	/*
-	 * Bounded wait: the rknpu ABI is synchronous, but an unbounded
-	 * non-interruptible wait leaves an unkillable D-state task if the NPU
-	 * wedges and even reset fails to signal the fence -> SIGKILL from a
-	 * crashing client can't unstick it and reboot hangs. drm_sched already
-	 * resets a stuck job within ~2s (500ms * up to 4); cap the wait past that
-	 * so a genuine wedge fails the request instead of the box. (Fable review.)
-	 */
 	if (rjob->inference_done_fence) {
 		long tout = dma_fence_wait_timeout(rjob->inference_done_fence,
 						   false, msecs_to_jiffies(5000));
 		if (tout <= 0) {
-			/*
-			 * Pre-existing bug (not introduced by multi-domain): this
-			 * branch used to log a warning and then fall through to
-			 * "args->task_counter = args->task_number; ret = 0;"
-			 * regardless -- i.e. reported SUCCESS to userspace even
-			 * though the job never actually finished (or we couldn't
-			 * prove it did). That silently hands back stale/garbage
-			 * output instead of an error librknnrt/ggml-rknpu2 could
-			 * detect and propagate. Report the real outcome instead:
-			 * -ETIMEDOUT if our bound simply expired, or dma_fence's
-			 * own negative error code if it has one (e.g. -ECANCELED
-			 * from a TDR-driven reset abandoning the job).
-			 *
-			 * Do NOT drm_sched_job_cleanup() here (that's what
-			 * out_cleanup below is for): the job was successfully
-			 * pushed onto the scheduler above, so it is still live
-			 * there (or being unwound by TDR) -- the scheduler holds
-			 * its own kref (see rocket_job_push()) and will properly
-			 * finish/free it via the normal completion or
-			 * timedout_job() path. Just drop our own reference.
-			 */
 			drm_warn(dev, "rkopnu: submit wait unfinished (%ld)\n", tout);
 			ret = tout == 0 ? -ETIMEDOUT : (int)tout;
+			args->task_counter = 0;
+			goto out_put_job;
+		}
+		if (rjob->inference_done_fence->error < 0) {
+			ret = rjob->inference_done_fence->error;
 			args->task_counter = 0;
 			goto out_put_job;
 		}
@@ -954,14 +922,12 @@ int rkopnu_ioctl_submit(struct drm_device *dev, void *data, struct drm_file *fil
 
 	args->task_counter = args->task_number;
 	ret = 0;
+	goto out_put_job;
 
 out_cleanup:
 	if (ret)
 		drm_sched_job_cleanup(&rjob->base);
 out_put_job:
 	rocket_job_put(rjob);
-out_vunmap:
-	drm_gem_vunmap(task_gem, &map);
-	drm_gem_object_put(task_gem);
 	return ret;
 }

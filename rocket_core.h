@@ -54,6 +54,8 @@ struct rocket_core {
 
 	struct mutex job_lock;
 	struct rocket_job *in_flight_job;
+	atomic_t irq_error;
+	bool pm_held;
 
 	spinlock_t fence_lock;
 

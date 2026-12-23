@@ -91,7 +91,7 @@ int rocket_ioctl_create_bo(struct drm_device *dev, void *data, struct drm_file *
 		rkt_obj->domain = NULL;
 		goto err;
 	}
-	rkt_obj->size = args->size;
+	rkt_obj->size = gem_obj->size;
 	rkt_obj->offset = 0;
 
 	sgt = drm_gem_shmem_get_pages_sgt(shmem_obj);
@@ -108,19 +108,28 @@ int rocket_ioctl_create_bo(struct drm_device *dev, void *data, struct drm_file *
 	if (ret)
 		goto err_put_domain;
 
-	ret = iommu_map_sgtable(rkt_obj->domain->domain,
-				rkt_obj->mm.start,
-				shmem_obj->sgt,
-				IOMMU_READ | IOMMU_WRITE);
-	if (ret < 0 || ret < args->size) {
-		drm_err(dev, "failed to map buffer: size=%d request_size=%u\n",
-			ret, args->size);
-		ret = -ENOMEM;
-		goto err_remove_node;
+	{
+		ssize_t mapped = iommu_map_sgtable(rkt_obj->domain->domain,
+						   rkt_obj->mm.start,
+						   shmem_obj->sgt,
+						   IOMMU_READ | IOMMU_WRITE);
+		if (mapped < 0) {
+			drm_err(dev, "failed to map buffer: err=%zd request_size=%u\n",
+				mapped, args->size);
+			ret = (int)mapped;
+			goto err_remove_node;
+		}
+		if ((size_t)mapped < rkt_obj->size) {
+			drm_err(dev, "failed to map buffer: mapped=%zd request_size=%u\n",
+				mapped, args->size);
+			if (mapped > 0)
+				iommu_unmap(rkt_obj->domain->domain,
+					    rkt_obj->mm.start, (size_t)mapped);
+			ret = -ENOMEM;
+			goto err_remove_node;
+		}
+		rkt_obj->size = (size_t)mapped;
 	}
-
-	/* iommu_map_sgtable might have aligned the size */
-	rkt_obj->size = ret;
 	args->offset = drm_vma_node_offset_addr(&gem_obj->vma_node);
 	args->dma_address = rkt_obj->mm.start;
 

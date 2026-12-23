@@ -33,9 +33,14 @@ struct rocket_device *rocket_device_init(struct platform_device *pdev,
 		if (of_device_is_available(core_node))
 			num_cores++;
 
+	if (num_cores == 0)
+		return ERR_PTR(-ENODEV);
+
 	rdev->cores = devm_kcalloc(dev, num_cores, sizeof(*rdev->cores), GFP_KERNEL);
 	if (!rdev->cores)
 		return ERR_PTR(-ENOMEM);
+	rdev->max_cores = num_cores;
+	rdev->registered = false;
 
 	dma_set_max_seg_size(dev, UINT_MAX);
 
@@ -51,10 +56,6 @@ struct rocket_device *rocket_device_init(struct platform_device *pdev,
 	if (err)
 		return ERR_PTR(-ENOMEM);
 
-	err = drm_dev_register(ddev, 0);
-	if (err)
-		return ERR_PTR(err);
-
 	return rdev;
 }
 
@@ -62,7 +63,10 @@ void rocket_device_fini(struct rocket_device *rdev)
 {
 	WARN_ON(rdev->num_cores > 0);
 
-	drm_dev_unregister(&rdev->ddev);
+	if (rdev->registered) {
+		drm_dev_unregister(&rdev->ddev);
+		rdev->registered = false;
+	}
 }
 
 /*
